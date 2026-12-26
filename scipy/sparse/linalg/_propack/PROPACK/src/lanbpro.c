@@ -2,6 +2,14 @@
 #include <float.h>
 #include "lanbpro.h"
 
+// References for the comments below:
+//
+// - R. M. Larsen (1998), "Lanczos bidiagonalization with partial reorthogonalization",
+//   DAIMI Report Series 27(537), Aarhus University.
+// - R. B. Lehoucq and D. C. Sorensen (1996), "Deflation techniques for an implicitly restarted
+//   Arnoldi iteration", SIAM J. Matrix Anal. Appl. 17(4), 789-821.
+// - H. Li, G. Tan and T. Zhao (2025), "Backward error analysis of the Lanczos
+//   bidiagonalization with reorthogonalization", J. Comput. Appl. Math. 460, 116414.
 
 static inline CBLAS_INT int_min(const CBLAS_INT a, const CBLAS_INT b) { return a < b ? a : b; }
 static inline CBLAS_INT int_max(const CBLAS_INT a, const CBLAS_INT b) { return a > b ? a : b; }
@@ -120,13 +128,24 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
     // Machine constants
     const float eps = FLT_EPSILON*0.5f;
     const float eps34 = powf(eps, 0.75f);
-    const float epsn = (float)int_max(m, n) * eps;
+    // Size of the rounding error in a new vector, relative to ||A||. It has two uses:
+    // - the rounding error term in the mu and nu recurrences;
+    // - the limit for deflation. A new vector smaller than `epsn2 * ||A||` is only rounding
+    //   error, so a random vector replaces it. This changes A by the size of the replaced
+    //   vector, so the limit must stay close to rounding level (Lehoucq and Sorensen 1996,
+    //   section 4). Larsen (1998, p. 42) gives O(eps * ||A||), without the constant. The
+    //   factor sqrt(max(m, n)) is a choice made here; the bound of Li, Tan and Zhao (2025) for
+    //   the total error with full reorthogonalization grows with the size in the same way.
     const float epsn2 = sqrtf((float)int_max(m, n)) * eps;
 
     // Local variables
     CBLAS_INT i, j, inu, imu, is, iidx, j0;
     float s, mumax, numax, alpha, beta, a1, b1, amax, anormest;
     int force_reorth, full_reorth;
+    // Whether deflation has just replaced a vector by a random one. The mu and nu recurrences
+    // do not describe a random vector, so they cannot select the vectors to reorthogonalize
+    // against. The next reorthogonalization must use all earlier vectors (Larsen 1998, p. 64).
+    int deflated = 0;
     CBLAS_INT ione = 1;
 
     // Set default parameters
@@ -231,23 +250,24 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
         sset_mu(k0 - 1, &work[inu], &iwork[iidx], epsn2);
         beta = *rnorm;
 
-        // Estimate ||B||_2^2 as ||B^T * B||_1
+        // Estimate ||B||_2^2 as ||B^T * B||_1. The elements of B can be negative after a
+        // restart, so the norm needs their absolute values.
         B[k0 - 1 + ldb] = beta;
         amax = 0.0f;
         for (j = 0; j < k0; j++)
         {
-            amax = fmaxf(amax, fmaxf(B[j], B[j + ldb]));
+            amax = fmaxf(amax, fmaxf(fabsf(B[j]), fabsf(B[j + ldb])));
             if (j == 0)
             {
                 anorm = fmaxf(anorm, FUDGE * alpha);
             } else if (j == 1) {
                 a1 = B[ldb] / amax;
-                a1 = FUDGE * amax * sqrtf(powf(B[0] / amax, 2) + a1 * a1 + B[1] / amax * a1);
+                a1 = FUDGE * amax * sqrtf(powf(B[0] / amax, 2) + a1 * a1 + fabsf(B[1] / amax * a1));
                 anorm = fmaxf(anorm, a1);
             } else {
                 a1 = B[j - 1] / amax;
                 b1 = B[j - 1 + ldb] / amax;
-                a1 = FUDGE * amax * sqrtf(a1 * a1 + b1 * b1 + a1 * B[j - 2 + ldb] / amax + B[j] / amax * b1);
+                a1 = FUDGE * amax * sqrtf(a1 * a1 + b1 * b1 + fabsf(a1 * B[j - 2 + ldb] / amax) + fabsf(B[j] / amax * b1));
                 anorm = fmaxf(anorm, a1);
             }
         }
@@ -300,11 +320,11 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
             if (j == 1)
             {
                 a1 = B[ldb] / amax;
-                a1 = FUDGE * amax * sqrtf(powf(B[0] / amax, 2) + a1 * a1 + B[1] / amax * a1);
+                a1 = FUDGE * amax * sqrtf(powf(B[0] / amax, 2) + a1 * a1 + fabsf(B[1] / amax * a1));
             } else {
                 a1 = B[j - 1] / amax;
                 b1 = B[j - 1 + ldb] / amax;
-                a1 = FUDGE * amax * sqrtf(a1 * a1 + b1 * b1 + a1 * B[j - 2 + ldb] / amax + B[j] / amax * b1);
+                a1 = FUDGE * amax * sqrtf(a1 * a1 + b1 * b1 + fabsf(a1 * B[j - 2 + ldb] / amax) + fabsf(B[j] / amax * b1));
             }
             anorm = fmaxf(anorm, a1);
         }
@@ -318,7 +338,7 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
         // Reorthogonalize if necessary
         if ((full_reorth || numax > delta || force_reorth) && alpha != 0.0f)
         {
-            if ((full_reorth) || (eta == 0.0f))
+            if ((full_reorth) || (eta == 0.0f) || deflated)
             {
                 iwork[iidx] = 0;
                 iwork[iidx + 1] = j - 1;
@@ -331,12 +351,13 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
             sreorth(n, j - 1, V, ldv, &V[j * ldv], &alpha, &iwork[iidx], kappa, &work[is], cgs);
             sset_mu(j - 1, &work[inu], &iwork[iidx], eps);
             numax = eta;
+            deflated = 0;
 
             force_reorth = (force_reorth ? 0 : 1);
         }
 
         // Check whether an invariant subspace was found
-        if ((alpha < anorm * epsn) && (j < *k - 1))
+        if ((alpha < anorm * epsn2) && (j < *k - 1))
         {
             *rnorm = alpha;
             alpha = 0.0f;
@@ -363,6 +384,7 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
                 ssafescal(n, alpha, &V[j * ldv]);
                 alpha = 0.0f;
                 force_reorth = 1;
+                deflated = 1;
                 if (delta > 0.0f) { full_reorth = 0; }
             }
 
@@ -412,7 +434,7 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
             a1 = hypotf(B[0], B[ldb]);
         } else {
             a1 = B[j] / amax;
-            a1 = amax * sqrtf(a1 * a1 + powf(B[j + ldb] / amax, 2) + a1 * B[j - 1 + ldb] / amax);
+            a1 = amax * sqrtf(a1 * a1 + powf(B[j + ldb] / amax, 2) + fabsf(a1 * B[j - 1 + ldb] / amax));
         }
         anorm = fmaxf(anorm, a1);
 
@@ -425,7 +447,7 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
         // Reorthogonalize u_{j+1} if necessary
         if ((full_reorth || (mumax > delta) || force_reorth) && beta != 0.0f)
         {
-            if ((full_reorth) || (eta == 0.0f))
+            if ((full_reorth) || (eta == 0.0f) || deflated)
             {
                 iwork[iidx] = 0;
                 iwork[iidx + 1] = j;
@@ -448,11 +470,12 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
             sreorth(m, j, U, ldu, &U[(j + 1) * ldu], &beta, &iwork[iidx], kappa, &work[is], cgs);
             sset_mu(j, &work[imu], &iwork[iidx], eps);
             mumax = eta;
+            deflated = 0;
             force_reorth = (force_reorth ? 0 : 1);
         }
 
         // Check whether an invariant subspace was found
-        if ((beta < anorm * epsn) && (j < *k - 1))
+        if ((beta < anorm * epsn2) && (j < *k - 1))
         {
             *rnorm = beta;
             beta = 0.0f;
@@ -477,6 +500,7 @@ void slanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
                 ssafescal(m, beta, &U[(j + 1) * ldu]);
                 beta = 0.0f;
                 force_reorth = 1;
+                deflated = 1;
                 if (delta > 0.0f) { full_reorth = 0; }
             }
         } else if (!full_reorth && (j < *k - 1) && (delta * beta < anorm * eps)) {
@@ -508,13 +532,24 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
     // Machine constants
     const double eps = DBL_EPSILON*0.5;
     const double eps34 = pow(eps, 0.75);
-    const double epsn = (double)int_max(m, n) * eps;
+    // Size of the rounding error in a new vector, relative to ||A||. It has two uses:
+    // - the rounding error term in the mu and nu recurrences;
+    // - the limit for deflation. A new vector smaller than `epsn2 * ||A||` is only rounding
+    //   error, so a random vector replaces it. This changes A by the size of the replaced
+    //   vector, so the limit must stay close to rounding level (Lehoucq and Sorensen 1996,
+    //   section 4). Larsen (1998, p. 42) gives O(eps * ||A||), without the constant. The
+    //   factor sqrt(max(m, n)) is a choice made here; the bound of Li, Tan and Zhao (2025) for
+    //   the total error with full reorthogonalization grows with the size in the same way.
     const double epsn2 = sqrt((double)int_max(m, n)) * eps;
 
     // Local variables
     CBLAS_INT i, j, inu, imu, is, iidx, j0;
     double s, mumax, numax, alpha, beta, a1, b1, amax, anormest;
     int force_reorth, full_reorth;
+    // Whether deflation has just replaced a vector by a random one. The mu and nu recurrences
+    // do not describe a random vector, so they cannot select the vectors to reorthogonalize
+    // against. The next reorthogonalization must use all earlier vectors (Larsen 1998, p. 64).
+    int deflated = 0;
     CBLAS_INT ione = 1;
 
     // Set default parameters
@@ -619,23 +654,24 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
         dset_mu(k0 - 1, &work[inu], &iwork[iidx], epsn2);
         beta = *rnorm;
 
-        // Estimate ||B||_2^2 as ||B^T * B||_1
+        // Estimate ||B||_2^2 as ||B^T * B||_1. The elements of B can be negative after a
+        // restart, so the norm needs their absolute values.
         B[k0 - 1 + ldb] = beta;
         amax = 0.0;
         for (j = 0; j < k0; j++)
         {
-            amax = fmax(amax, fmax(B[j], B[j + ldb]));
+            amax = fmax(amax, fmax(fabs(B[j]), fabs(B[j + ldb])));
             if (j == 0)
             {
                 anorm = fmax(anorm, FUDGE * alpha);
             } else if (j == 1) {
                 a1 = B[ldb] / amax;
-                a1 = FUDGE * amax * sqrt(pow(B[0] / amax, 2) + a1 * a1 + B[1] / amax * a1);
+                a1 = FUDGE * amax * sqrt(pow(B[0] / amax, 2) + a1 * a1 + fabs(B[1] / amax * a1));
                 anorm = fmax(anorm, a1);
             } else {
                 a1 = B[j - 1] / amax;
                 b1 = B[j - 1 + ldb] / amax;
-                a1 = FUDGE * amax * sqrt(a1 * a1 + b1 * b1 + a1 * B[j - 2 + ldb] / amax + B[j] / amax * b1);
+                a1 = FUDGE * amax * sqrt(a1 * a1 + b1 * b1 + fabs(a1 * B[j - 2 + ldb] / amax) + fabs(B[j] / amax * b1));
                 anorm = fmax(anorm, a1);
             }
         }
@@ -687,11 +723,11 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
             // Update estimate of ||A||_2
             if (j == 1) {
                 a1 = B[ldb] / amax;
-                a1 = FUDGE * amax * sqrt(pow(B[0] / amax, 2) + a1 * a1 + B[1] / amax * a1);
+                a1 = FUDGE * amax * sqrt(pow(B[0] / amax, 2) + a1 * a1 + fabs(B[1] / amax * a1));
             } else {
                 a1 = B[j - 1] / amax;
                 b1 = B[j - 1 + ldb] / amax;
-                a1 = FUDGE * amax * sqrt(a1 * a1 + b1 * b1 + a1 * B[j - 2 + ldb] / amax + B[j] / amax * b1);
+                a1 = FUDGE * amax * sqrt(a1 * a1 + b1 * b1 + fabs(a1 * B[j - 2 + ldb] / amax) + fabs(B[j] / amax * b1));
             }
             anorm = fmax(anorm, a1);
         }
@@ -705,7 +741,7 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
         // Reorthogonalize if necessary
         if ((full_reorth || numax > delta || force_reorth) && alpha != 0.0)
         {
-            if ((full_reorth) || (eta == 0.0))
+            if ((full_reorth) || (eta == 0.0) || deflated)
             {
                 iwork[iidx] = 0;
                 iwork[iidx + 1] = j - 1;
@@ -717,12 +753,13 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
             dreorth(n, j - 1, V, ldv, &V[j * ldv], &alpha, &iwork[iidx], kappa, &work[is], cgs);
             dset_mu(j - 1, &work[inu], &iwork[iidx], eps);
             numax = eta;
+            deflated = 0;
 
             force_reorth = (force_reorth ? 0 : 1);
         }
 
         // Check whether an invariant subspace was found
-        if ((alpha < anorm * epsn) && (j < *k - 1))
+        if ((alpha < anorm * epsn2) && (j < *k - 1))
         {
             *rnorm = alpha;
             alpha = 0.0;
@@ -749,6 +786,7 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
                 dsafescal(n, alpha, &V[j * ldv]);
                 alpha = 0.0;
                 force_reorth = 1;
+                deflated = 1;
                 if (delta > 0.0) { full_reorth = 0; }
             }
 
@@ -799,7 +837,7 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
             a1 = hypot(B[0], B[ldb]);
         } else {
             a1 = B[j] / amax;
-            a1 = amax * sqrt(a1 * a1 + pow(B[j + ldb] / amax, 2) + a1 * B[j - 1 + ldb] / amax);
+            a1 = amax * sqrt(a1 * a1 + pow(B[j + ldb] / amax, 2) + fabs(a1 * B[j - 1 + ldb] / amax));
         }
         anorm = fmax(anorm, a1);
         // Update the mu recurrence
@@ -811,7 +849,7 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
         // Reorthogonalize u_{j+1} if necessary
         if ((full_reorth || (mumax > delta) || force_reorth) && (beta != 0.0))
         {
-            if ((full_reorth) || (eta == 0.0))
+            if ((full_reorth) || (eta == 0.0) || deflated)
             {
                 iwork[iidx] = 0;
                 iwork[iidx + 1] = j;
@@ -834,12 +872,13 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
             dreorth(m, j, U, ldu, &U[(j + 1) * ldu], &beta, &iwork[iidx], kappa, &work[is], cgs);
             dset_mu(j, &work[imu], &iwork[iidx], eps);
             mumax = eta;
+            deflated = 0;
 
             force_reorth = (force_reorth ? 0 : 1);
         }
 
         // Check whether an invariant subspace was found
-        if ((beta < anorm * epsn) && (j < *k - 1))
+        if ((beta < anorm * epsn2) && (j < *k - 1))
         {
             *rnorm = beta;
             beta = 0.0;
@@ -864,6 +903,7 @@ void dlanbpro(CBLAS_INT m, CBLAS_INT n, CBLAS_INT k0, CBLAS_INT* k, PROPACK_apro
                 dsafescal(m, beta, &U[(j + 1) * ldu]);
                 beta = 0.0;
                 force_reorth = 1;
+                deflated = 1;
                 if (delta > 0.0) { full_reorth = 0; }
             }
         } else if (!full_reorth && (j < *k - 1) && (delta * beta < anorm * eps)) {
@@ -896,7 +936,14 @@ void clanbpro(
     // Machine constants
     const float eps = FLT_EPSILON*0.5;
     const float eps34 = powf(eps, 0.75f);
-    const float epsn = (float)int_max(m, n) * eps;
+    // Size of the rounding error in a new vector, relative to ||A||. It has two uses:
+    // - the rounding error term in the mu and nu recurrences;
+    // - the limit for deflation. A new vector smaller than `epsn2 * ||A||` is only rounding
+    //   error, so a random vector replaces it. This changes A by the size of the replaced
+    //   vector, so the limit must stay close to rounding level (Lehoucq and Sorensen 1996,
+    //   section 4). Larsen (1998, p. 42) gives O(eps * ||A||), without the constant. The
+    //   factor sqrt(max(m, n)) is a choice made here; the bound of Li, Tan and Zhao (2025) for
+    //   the total error with full reorthogonalization grows with the size in the same way.
     const float epsn2 = sqrtf((float)int_max(m, n)) * eps;
 
     // Local variables
@@ -904,6 +951,10 @@ void clanbpro(
     float mumax, numax, alpha, beta, a1, b1, amax, anormest, nrm;
     PROPACK_CPLXF_TYPE s;
     int force_reorth, full_reorth;
+    // Whether deflation has just replaced a vector by a random one. The mu and nu recurrences
+    // do not describe a random vector, so they cannot select the vectors to reorthogonalize
+    // against. The next reorthogonalization must use all earlier vectors (Larsen 1998, p. 64).
+    int deflated = 0;
     CBLAS_INT ione = 1;
 
     // Set default parameters
@@ -1010,23 +1061,24 @@ void clanbpro(
         sset_mu(k0 - 1, &swork[inu], &iwork[iidx], epsn2);
         beta = *rnorm;
 
-        // Estimate ||B||_2^2 as ||B^T * B||_1
+        // Estimate ||B||_2^2 as ||B^T * B||_1. The elements of B can be negative after a
+        // restart, so the norm needs their absolute values.
         B[k0 - 1 + ldb] = beta;
         amax = 0.0f;
         for (j = 0; j < k0; j++)
         {
-            amax = fmaxf(amax, fmaxf(B[j], B[j + ldb]));
+            amax = fmaxf(amax, fmaxf(fabsf(B[j]), fabsf(B[j + ldb])));
             if (j == 0)
             {
                 anorm = fmaxf(anorm, FUDGE * alpha);
             } else if (j == 1) {
                 a1 = B[ldb] / amax;
-                a1 = FUDGE * amax * sqrtf(powf(B[0] / amax, 2) + a1 * a1 + B[1] / amax * a1);
+                a1 = FUDGE * amax * sqrtf(powf(B[0] / amax, 2) + a1 * a1 + fabsf(B[1] / amax * a1));
                 anorm = fmaxf(anorm, a1);
             } else {
                 a1 = B[j - 1] / amax;
                 b1 = B[j - 1 + ldb] / amax;
-                a1 = FUDGE * amax * sqrtf(a1 * a1 + b1 * b1 + a1 * B[j - 2 + ldb] / amax + B[j] / amax * b1);
+                a1 = FUDGE * amax * sqrtf(a1 * a1 + b1 * b1 + fabsf(a1 * B[j - 2 + ldb] / amax) + fabsf(B[j] / amax * b1));
                 anorm = fmaxf(anorm, a1);
             }
         }
@@ -1074,11 +1126,11 @@ void clanbpro(
             if (j == 1)
             {
                 a1 = B[ldb] / amax;
-                a1 = FUDGE * amax * sqrtf(powf(B[0] / amax, 2) + a1 * a1 + B[1] / amax * a1);
+                a1 = FUDGE * amax * sqrtf(powf(B[0] / amax, 2) + a1 * a1 + fabsf(B[1] / amax * a1));
             } else {
                 a1 = B[j - 1] / amax;
                 b1 = B[j - 1 + ldb] / amax;
-                a1 = FUDGE * amax * sqrtf(a1 * a1 + b1 * b1 + a1 * B[j - 2 + ldb] / amax + B[j] / amax * b1);
+                a1 = FUDGE * amax * sqrtf(a1 * a1 + b1 * b1 + fabsf(a1 * B[j - 2 + ldb] / amax) + fabsf(B[j] / amax * b1));
             }
             anorm = fmaxf(anorm, a1);
         }
@@ -1092,7 +1144,7 @@ void clanbpro(
         // Reorthogonalize if necessary
         if ((full_reorth || (numax > delta) || force_reorth) && alpha != 0.0f)
         {
-            if ((full_reorth) || (eta == 0.0f))
+            if ((full_reorth) || (eta == 0.0f) || deflated)
             {
                 iwork[iidx] = 0;
                 iwork[iidx + 1] = j - 1;
@@ -1105,12 +1157,13 @@ void clanbpro(
             creorth(n, j - 1, V, ldv, &V[j * ldv], &alpha, &iwork[iidx], kappa, &cwork[is], cgs);
             sset_mu(j - 1, &swork[inu], &iwork[iidx], eps);
             numax = eta;
+            deflated = 0;
 
             force_reorth = (force_reorth ? 0 : 1);
         }
 
         // Check whether an invariant subspace was found
-        if ((alpha < anorm * epsn) && (j < *k - 1))
+        if ((alpha < anorm * epsn2) && (j < *k - 1))
         {
             *rnorm = alpha;
             alpha = 0.0f;
@@ -1137,6 +1190,7 @@ void clanbpro(
                 csafescal(n, alpha, &V[j * ldv]);
                 alpha = 0.0f;
                 force_reorth = 1;
+                deflated = 1;
                 if (delta > 0.0f) { full_reorth = 0; }
             }
 
@@ -1182,7 +1236,7 @@ void clanbpro(
             a1 = hypotf(B[0], B[ldb]);
         } else {
             a1 = B[j] / amax;
-            a1 = amax * sqrtf(a1 * a1 + powf(B[j + ldb] / amax, 2) + a1 * B[j - 1 + ldb] / amax);
+            a1 = amax * sqrtf(a1 * a1 + powf(B[j + ldb] / amax, 2) + fabsf(a1 * B[j - 1 + ldb] / amax));
         }
         anorm = fmaxf(anorm, a1);
 
@@ -1195,7 +1249,7 @@ void clanbpro(
         // Reorthogonalize u_{j+1} if necessary
         if ((full_reorth || mumax > delta || force_reorth) && beta != 0.0f)
         {
-            if ((full_reorth) || (eta == 0.0f))
+            if ((full_reorth) || (eta == 0.0f) || deflated)
             {
                 iwork[iidx] = 0;
                 iwork[iidx + 1] = j;
@@ -1218,12 +1272,13 @@ void clanbpro(
             creorth(m, j, U, ldu, &U[(j + 1) * ldu], &beta, &iwork[iidx], kappa, &cwork[is], cgs);
             sset_mu(j, &swork[imu], &iwork[iidx], eps);
             mumax = eta;
+            deflated = 0;
 
             force_reorth = (force_reorth ? 0 : 1);
         }
 
         // Check whether an invariant subspace was found
-        if ((beta < anorm * epsn) && (j < *k - 1))
+        if ((beta < anorm * epsn2) && (j < *k - 1))
         {
             *rnorm = beta;
             beta = 0.0f;
@@ -1249,6 +1304,7 @@ void clanbpro(
                 csafescal(m, beta, &U[(j + 1) * ldu]);
                 beta = 0.0f;
                 force_reorth = 1;
+                deflated = 1;
                 if (delta > 0.0f) { full_reorth = 0; }
             }
         } else if (!full_reorth && (j < *k - 1) && (delta * beta < anorm * eps)) {
@@ -1281,7 +1337,14 @@ void zlanbpro(
     // Machine constants
     const double eps = DBL_EPSILON*0.5;
     const double eps34 = pow(eps, 0.75);
-    const double epsn = (double)int_max(m, n) * eps;
+    // Size of the rounding error in a new vector, relative to ||A||. It has two uses:
+    // - the rounding error term in the mu and nu recurrences;
+    // - the limit for deflation. A new vector smaller than `epsn2 * ||A||` is only rounding
+    //   error, so a random vector replaces it. This changes A by the size of the replaced
+    //   vector, so the limit must stay close to rounding level (Lehoucq and Sorensen 1996,
+    //   section 4). Larsen (1998, p. 42) gives O(eps * ||A||), without the constant. The
+    //   factor sqrt(max(m, n)) is a choice made here; the bound of Li, Tan and Zhao (2025) for
+    //   the total error with full reorthogonalization grows with the size in the same way.
     const double epsn2 = sqrt((double)int_max(m, n)) * eps;
 
     // Local variables
@@ -1289,6 +1352,10 @@ void zlanbpro(
     double mumax, numax, alpha, beta, a1, b1, amax, anormest, nrm;
     PROPACK_CPLX_TYPE s;
     int force_reorth, full_reorth;
+    // Whether deflation has just replaced a vector by a random one. The mu and nu recurrences
+    // do not describe a random vector, so they cannot select the vectors to reorthogonalize
+    // against. The next reorthogonalization must use all earlier vectors (Larsen 1998, p. 64).
+    int deflated = 0;
     CBLAS_INT ione = 1;
 
     // Set default parameters
@@ -1395,23 +1462,24 @@ void zlanbpro(
         dset_mu(k0 - 1, &dwork[inu], &iwork[iidx], epsn2);
         beta = *rnorm;
 
-        // Estimate ||B||_2^2 as ||B^T * B||_1
+        // Estimate ||B||_2^2 as ||B^T * B||_1. The elements of B can be negative after a
+        // restart, so the norm needs their absolute values.
         B[k0 - 1 + ldb] = beta;
         amax = 0.0;
         for (j = 0; j < k0; j++)
         {
-            amax = fmax(amax, fmax(B[j], B[j + ldb]));
+            amax = fmax(amax, fmax(fabs(B[j]), fabs(B[j + ldb])));
             if (j == 0)
             {
                 anorm = fmax(anorm, FUDGE * alpha);
             } else if (j == 1) {
                 a1 = B[ldb] / amax;
-                a1 = FUDGE * amax * sqrt(pow(B[0] / amax, 2) + a1 * a1 + B[1] / amax * a1);
+                a1 = FUDGE * amax * sqrt(pow(B[0] / amax, 2) + a1 * a1 + fabs(B[1] / amax * a1));
                 anorm = fmax(anorm, a1);
             } else {
                 a1 = B[j - 1] / amax;
                 b1 = B[j - 1 + ldb] / amax;
-                a1 = FUDGE * amax * sqrt(a1 * a1 + b1 * b1 + a1 * B[j - 2 + ldb] / amax + B[j] / amax * b1);
+                a1 = FUDGE * amax * sqrt(a1 * a1 + b1 * b1 + fabs(a1 * B[j - 2 + ldb] / amax) + fabs(B[j] / amax * b1));
                 anorm = fmax(anorm, a1);
             }
         }
@@ -1459,11 +1527,11 @@ void zlanbpro(
             if (j == 1)
             {
                 a1 = B[ldb] / amax;
-                a1 = FUDGE * amax * sqrt(pow(B[0] / amax, 2) + a1 * a1 + B[1] / amax * a1);
+                a1 = FUDGE * amax * sqrt(pow(B[0] / amax, 2) + a1 * a1 + fabs(B[1] / amax * a1));
             } else {
                 a1 = B[j - 1] / amax;
                 b1 = B[j - 1 + ldb] / amax;
-                a1 = FUDGE * amax * sqrt(a1 * a1 + b1 * b1 + a1 * B[j - 2 + ldb] / amax + B[j] / amax * b1);
+                a1 = FUDGE * amax * sqrt(a1 * a1 + b1 * b1 + fabs(a1 * B[j - 2 + ldb] / amax) + fabs(B[j] / amax * b1));
             }
             anorm = fmax(anorm, a1);
         }
@@ -1477,7 +1545,7 @@ void zlanbpro(
         // Reorthogonalize if necessary
         if ((full_reorth || numax > delta || force_reorth) && alpha != 0.0)
         {
-            if ((full_reorth) || (eta == 0.0))
+            if ((full_reorth) || (eta == 0.0) || deflated)
             {
                 iwork[iidx] = 0;
                 iwork[iidx + 1] = j - 1;
@@ -1490,12 +1558,13 @@ void zlanbpro(
             zreorth(n, j - 1, V, ldv, &V[j * ldv], &alpha, &iwork[iidx], kappa, &zwork[is], cgs);
             dset_mu(j - 1, &dwork[inu], &iwork[iidx], eps);
             numax = eta;
+            deflated = 0;
 
             force_reorth = (force_reorth ? 0 : 1);
         }
 
         // Check whether an invariant subspace was found
-        if ((alpha < anorm * epsn) && (j < *k - 1))
+        if ((alpha < anorm * epsn2) && (j < *k - 1))
         {
             *rnorm = alpha;
             alpha = 0.0;
@@ -1522,6 +1591,7 @@ void zlanbpro(
                 zsafescal(n, alpha, &V[j * ldv]);
                 alpha = 0.0;
                 force_reorth = 1;
+                deflated = 1;
                 if (delta > 0.0) { full_reorth = 0; }
             }
 
@@ -1567,7 +1637,7 @@ void zlanbpro(
             a1 = hypot(B[0], B[ldb]);
         } else {
             a1 = B[j] / amax;
-            a1 = amax * sqrt(a1 * a1 + pow(B[j + ldb] / amax, 2) + a1 * B[j - 1 + ldb] / amax);
+            a1 = amax * sqrt(a1 * a1 + pow(B[j + ldb] / amax, 2) + fabs(a1 * B[j - 1 + ldb] / amax));
         }
         anorm = fmax(anorm, a1);
 
@@ -1580,7 +1650,7 @@ void zlanbpro(
         // Reorthogonalize u_{j+1} if necessary
         if ((full_reorth || (mumax > delta) || force_reorth) && (beta != 0.0))
         {
-            if ((full_reorth) || (eta == 0.0))
+            if ((full_reorth) || (eta == 0.0) || deflated)
             {
                 iwork[iidx] = 0;
                 iwork[iidx + 1] = j;
@@ -1603,12 +1673,13 @@ void zlanbpro(
             zreorth(m, j, U, ldu, &U[(j + 1) * ldu], &beta, &iwork[iidx], kappa, &zwork[is], cgs);
             dset_mu(j, &dwork[imu], &iwork[iidx], eps);
             mumax = eta;
+            deflated = 0;
 
             force_reorth = (force_reorth ? 0 : 1);
         }
 
         // Check whether an invariant subspace was found
-        if ((beta < anorm * epsn) && (j < *k - 1))
+        if ((beta < anorm * epsn2) && (j < *k - 1))
         {
             *rnorm = beta;
             beta = 0.0;
@@ -1634,6 +1705,7 @@ void zlanbpro(
                 zsafescal(m, beta, &U[(j + 1) * ldu]);
                 beta = 0.0;
                 force_reorth = 1;
+                deflated = 1;
                 if (delta > 0.0) { full_reorth = 0; }
             }
         } else if (!full_reorth && (j < *k - 1) && (delta * beta < anorm * eps)) {

@@ -8,9 +8,248 @@
 #include "ritzvec.h"
 #include "blaslapack_declarations.h"
 
+// References for the comments below:
+//
+// - J. Baglama and L. Reichel (2005), "Augmented implicitly restarted Lanczos
+//   bidiagonalization methods", SIAM J. Sci. Comput. 27(1), 19-42.
+// - V. Hernandez, J. E. Roman and A. Tomas (2008), "A robust and efficient parallel SVD solver
+//   based on restarted Lanczos bidiagonalization", Electron. Trans. Numer. Anal. 31, 68-85.
+// - R. B. Lehoucq and D. C. Sorensen (1996), "Deflation techniques for an implicitly restarted
+//   Arnoldi iteration", SIAM J. Matrix Anal. Appl. 17(4), 789-821.
+// - R. B. Morgan (1996), "On restarting the Arnoldi method for large nonsymmetric eigenvalue
+//   problems", Math. Comp. 65(215), 1213-1230.
+// - D. C. Sorensen (1992), "Implicit application of polynomial filters in a k-step Arnoldi
+//   method", SIAM J. Matrix Anal. Appl. 13(1), 357-385.
+// - K. Wu and H. Simon (2000), "Thick-restart Lanczos method for large symmetric eigenvalue
+//   problems", SIAM J. Matrix Anal. Appl. 22(2), 602-616.
+//
+// Each of the four drivers below repeats these steps:
+//
+// 1. Extend A * V = U * B from `kold` to `dim` columns (lanbpro).
+// 2. Compute the singular values of B, and their error bounds.
+// 3. Count the wanted values that have converged. Stop if all of them have.
+// 4. Restart: apply `dim - k` implicit shifts, which move the wanted part of the subspace into
+//    its first `k` columns, and discard the rest. For the smallest singular values:
+//    - {s,d}num_keep chooses `k`, unless the caller gave the number of shifts;
+//    - if {s,d}is_split finds that shifts cannot work, start again from the one vector that
+//      {s,d}sum_smallest computes.
 
 static inline CBLAS_INT int_min(const CBLAS_INT a, const CBLAS_INT b) { return a < b ? a : b; }
 static inline CBLAS_INT int_max(const CBLAS_INT a, const CBLAS_INT b) { return a > b ? a : b; }
+
+
+/**
+ * @brief Check whether a negligible element splits the bidiagonal matrix B.
+ *
+ * B then consists of two independent blocks, and implicit shifts act only on the first.
+ *
+ * @param dim    Number of columns of B.
+ * @param alpha  Diagonal of B.
+ * @param beta   Subdiagonal of B.
+ * @param tol    Elements up to this size are negligible.
+ */
+static int sis_split(const CBLAS_INT dim, const float* alpha, const float* beta, const float tol)
+{
+    for (CBLAS_INT i = 0; i < dim - 1; i++)
+    {
+        if ((fabsf(alpha[i]) <= tol) || (fabsf(beta[i]) <= tol)) { return 1; }
+    }
+    return 0;
+}
+
+
+/**
+ * @brief Compute the sum of the left singular vectors of B for its smallest singular values.
+ *
+ * U * y is then the sum of the wanted left Ritz vectors of A.
+ *
+ * @param ignorelast  Whether the last row of B is zero.
+ * @param dim         Number of columns of B; it has dim + 1 rows.
+ * @param neig        Number of singular vectors to add up.
+ * @param D           Diagonal of B; overwritten.
+ * @param E           Subdiagonal of B; overwritten.
+ * @param Qt          Workspace of size (dim + 1) * (dim + 1).
+ * @param X           Workspace of size dim * dim.
+ * @param work        Workspace of size 4 * dim.
+ * @param y           Output, of size dim + 1.
+ */
+static void ssum_smallest(const int ignorelast, CBLAS_INT dim, const CBLAS_INT neig, float* D, float* E,
+                          float* Qt, float* X, float* work, float* y)
+{
+    CBLAS_INT int0 = 0, int1 = 1, lapinfo;
+    float c1, c2, unused = 0.0f;
+
+    // B = Q * [R; 0], and R = X * S * Y^T.
+    sbdqr(ignorelast, 1, dim, D, E, &c1, &c2, Qt, dim + 1);
+    for (CBLAS_INT i = 0; i < dim * dim; i++) { X[i] = 0.0f; }
+    for (CBLAS_INT i = 0; i < dim; i++) { X[i * (dim + 1)] = 1.0f; }
+    BLAS_FUNC(sbdsqr)("U", &dim, &int0, &dim, &int0, D, E, &unused, &int1, X, &dim, &unused, &int1, work, &lapinfo);
+
+    // y = Q * [s; 0], where s is the sum of the last `neig` columns of X.
+    for (CBLAS_INT i = 0; i < dim + 1; i++) { y[i] = 0.0f; }
+    for (CBLAS_INT l = 0; l < dim; l++)
+    {
+        float s = 0.0f;
+        for (CBLAS_INT j = int_max(dim - neig, 0); j < dim; j++) { s += X[l + j * dim]; }
+        for (CBLAS_INT i = 0; i < dim + 1; i++) { y[i] += Qt[l + i * (dim + 1)] * s; }
+    }
+}
+
+
+/**
+ * @brief Check whether a negligible element splits the bidiagonal matrix B.
+ *
+ * B then consists of two independent blocks, and implicit shifts act only on the first.
+ *
+ * @param dim    Number of columns of B.
+ * @param alpha  Diagonal of B.
+ * @param beta   Subdiagonal of B.
+ * @param tol    Elements up to this size are negligible.
+ */
+static int dis_split(const CBLAS_INT dim, const double* alpha, const double* beta, const double tol)
+{
+    for (CBLAS_INT i = 0; i < dim - 1; i++)
+    {
+        if ((fabs(alpha[i]) <= tol) || (fabs(beta[i]) <= tol)) { return 1; }
+    }
+    return 0;
+}
+
+
+/**
+ * @brief Compute the sum of the left singular vectors of B for its smallest singular values.
+ *
+ * U * y is then the sum of the wanted left Ritz vectors of A.
+ *
+ * @param ignorelast  Whether the last row of B is zero.
+ * @param dim         Number of columns of B; it has dim + 1 rows.
+ * @param neig        Number of singular vectors to add up.
+ * @param D           Diagonal of B; overwritten.
+ * @param E           Subdiagonal of B; overwritten.
+ * @param Qt          Workspace of size (dim + 1) * (dim + 1).
+ * @param X           Workspace of size dim * dim.
+ * @param work        Workspace of size 4 * dim.
+ * @param y           Output, of size dim + 1.
+ */
+static void dsum_smallest(const int ignorelast, CBLAS_INT dim, const CBLAS_INT neig, double* D, double* E,
+                          double* Qt, double* X, double* work, double* y)
+{
+    CBLAS_INT int0 = 0, int1 = 1, lapinfo;
+    double c1, c2, unused = 0.0;
+
+    // B = Q * [R; 0], and R = X * S * Y^T.
+    dbdqr(ignorelast, 1, dim, D, E, &c1, &c2, Qt, dim + 1);
+    for (CBLAS_INT i = 0; i < dim * dim; i++) { X[i] = 0.0; }
+    for (CBLAS_INT i = 0; i < dim; i++) { X[i * (dim + 1)] = 1.0; }
+    BLAS_FUNC(dbdsqr)("U", &dim, &int0, &dim, &int0, D, E, &unused, &int1, X, &dim, &unused, &int1, work, &lapinfo);
+
+    // y = Q * [s; 0], where s is the sum of the last `neig` columns of X.
+    for (CBLAS_INT i = 0; i < dim + 1; i++) { y[i] = 0.0; }
+    for (CBLAS_INT l = 0; l < dim; l++)
+    {
+        double s = 0.0;
+        for (CBLAS_INT j = int_max(dim - neig, 0); j < dim; j++) { s += X[l + j * dim]; }
+        for (CBLAS_INT i = 0; i < dim + 1; i++) { y[i] += Qt[l + i * (dim + 1)] * s; }
+    }
+}
+
+
+/**
+ * @brief Choose the number of smallest singular triplets to keep at a restart.
+ *
+ * There is a balance: if a restart keeps more triplets, each later step reduces the error
+ * more, but there are fewer steps before the next restart. With q triplets kept, there are
+ * dim - q steps, and each reduces the error by a factor that depends on exp(-sqrt(gamma)),
+ * where
+ *
+ *     gamma = (next^2 - wanted^2) / (largest^2 - wanted^2)
+ *
+ * is the effective gap ratio. `wanted` is the largest of the wanted singular values, and
+ * `next` is the smallest one that is not kept. The squares are the eigenvalues of A * A^T. So
+ * this function returns the q that maximizes
+ *
+ *     xi = (dim - q) * sqrt(gamma)
+ *
+ * This is the strategy "maximize xi" in section 4 of Wu and Simon (2000), including their
+ * upper limit for q; Morgan (1996, section 5) explains the estimate, with a similar gamma.
+ *
+ * There is one difference from the paper: the upper limit is at least neig + 1, if that leaves
+ * two or more steps. The limit in the paper is neig for a small subspace (dim less than about
+ * 5 * (neig + 1) / 3), and a restart that keeps only the wanted vectors can then lose one of
+ * them.
+ *
+ * @param dim    Number of singular values of B.
+ * @param neig   Number of wanted singular values.
+ * @param nconv  Number of converged singular values.
+ * @param theta  Singular values of B, in descending order.
+ */
+static CBLAS_INT snum_keep(const CBLAS_INT dim, const CBLAS_INT neig, const CBLAS_INT nconv, const float* theta)
+{
+    const CBLAS_INT paper_limit = (3 * dim + 2 * nconv) / 5;
+    const CBLAS_INT limit = int_min(int_max(neig + 1, paper_limit), dim - 2);
+    const float largest = theta[0];
+    const float wanted = theta[dim - neig] / largest;
+    CBLAS_INT keep = neig;
+    float best = 0.0f;
+
+    for (CBLAS_INT q = neig; q <= limit; q++)
+    {
+        const float next = theta[dim - 1 - q] / largest;
+        // Without the denominator of gamma, which is the same for every q
+        const float xi = (dim - q) * sqrtf((next - wanted) * (next + wanted));
+        if (xi > best) { best = xi; keep = q; }
+    }
+    return keep;
+}
+
+
+/**
+ * @brief Choose the number of smallest singular triplets to keep at a restart.
+ *
+ * There is a balance: if a restart keeps more triplets, each later step reduces the error
+ * more, but there are fewer steps before the next restart. With q triplets kept, there are
+ * dim - q steps, and each reduces the error by a factor that depends on exp(-sqrt(gamma)),
+ * where
+ *
+ *     gamma = (next^2 - wanted^2) / (largest^2 - wanted^2)
+ *
+ * is the effective gap ratio. `wanted` is the largest of the wanted singular values, and
+ * `next` is the smallest one that is not kept. The squares are the eigenvalues of A * A^T. So
+ * this function returns the q that maximizes
+ *
+ *     xi = (dim - q) * sqrt(gamma)
+ *
+ * This is the strategy "maximize xi" in section 4 of Wu and Simon (2000), including their
+ * upper limit for q; Morgan (1996, section 5) explains the estimate, with a similar gamma.
+ *
+ * There is one difference from the paper: the upper limit is at least neig + 1, if that leaves
+ * two or more steps. The limit in the paper is neig for a small subspace (dim less than about
+ * 5 * (neig + 1) / 3), and a restart that keeps only the wanted vectors can then lose one of
+ * them.
+ *
+ * @param dim    Number of singular values of B.
+ * @param neig   Number of wanted singular values.
+ * @param nconv  Number of converged singular values.
+ * @param theta  Singular values of B, in descending order.
+ */
+static CBLAS_INT dnum_keep(const CBLAS_INT dim, const CBLAS_INT neig, const CBLAS_INT nconv, const double* theta)
+{
+    const CBLAS_INT paper_limit = (3 * dim + 2 * nconv) / 5;
+    const CBLAS_INT limit = int_min(int_max(neig + 1, paper_limit), dim - 2);
+    const double largest = theta[0];
+    const double wanted = theta[dim - neig] / largest;
+    CBLAS_INT keep = neig;
+    double best = 0.0;
+
+    for (CBLAS_INT q = neig; q <= limit; q++)
+    {
+        const double next = theta[dim - 1 - q] / largest;
+        // Without the denominator of gamma, which is the same for every q
+        const double xi = (dim - q) * sqrt((next - wanted) * (next + wanted));
+        if (xi > best) { best = xi; keep = q; }
+    }
+    return keep;
+}
 
 
 void slansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_INT dim, CBLAS_INT p, CBLAS_INT *neig, CBLAS_INT maxiter,
@@ -37,7 +276,8 @@ void slansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
 
     // Guard against absurd arguments
     dim = int_min(int_min(dim, n + 1), m + 1);
-    k = dim - p;
+    // A restart keeps k columns. If p is negative, num_keep chooses k at each restart.
+    k = (p < 0) ? *neig : dim - p;
     tol = fminf(1.0f, fmaxf(16.0f * eps, tolin));
     anorm = 0.0f;
 
@@ -83,8 +323,9 @@ void slansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
         // Zero out bounds array
         for (i = 0; i < dim + 1; i++) { work[ibnd + i] = 0.0f; }
 
-        // QR factorization of bidiagonal matrix
-        sbdqr((dim == int_min(m, n)), 0, dim, &work[ialpha1], &work[ibeta1],
+        // QR factorization of bidiagonal matrix. If U has m columns, its span is complete,
+        // and the last row of B is zero.
+        sbdqr((dim == m), 0, dim, &work[ialpha1], &work[ibeta1],
               &work[ibnd + dim - 1], &work[ibnd + dim], &work[ip], dim + 1);
 
         // SVD of bidiagonal matrix
@@ -99,17 +340,20 @@ void slansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             anorm = fmaxf(anorm, work[ialpha1]);
         }
 
-        // Scale error bounds by rnorm
+        // Scale error bounds by rnorm. If V has n columns, its span is complete, and the
+        // singular values of B are exact.
         for (i = 0; i < dim; i++)
         {
-            work[ibnd + i] = fabsf(rnorm * work[ibnd + i]);
+            work[ibnd + i] = (dim == n) ? 0.0f : fabsf(rnorm * work[ibnd + i]);
         }
 
-        // Refine error bounds using the "Gap theorem"
-        if (which == 0)  // which == 'S' (smallest)
+        // Refine error bounds using the "Gap theorem", but not for the smallest singular values.
+        // The theorem needs the gap to every other singular value of A. A value that B does not
+        // contain yet, such as the second copy of a repeated value, can make that gap much
+        // smaller than it seems. The bounds without refinement are the residual norms; Baglama
+        // and Reichel (2005, eq. 2.13) also test these.
+        if (which != 0)
         {
-            srefinebounds(int_min(m, n), dim, &work[ialpha1], &work[ibnd], epsn * anorm, eps34);
-        } else {  // which == 'L' (largest)
             srefinebounds(int_min(m, n), int_min(dim, *neig), &work[ialpha1], &work[ibnd], epsn * anorm, eps34);
         }
 
@@ -158,6 +402,30 @@ void slansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
 
         if (nconv < *neig)
         {
+            // If a negligible element splits B, the shifts below act only on the first block
+            // (Sorensen 1992, Remark 3; Lehoucq and Sorensen 1996, section 4.3), so restarts can
+            // keep the wrong vectors forever. Start again from one vector, the sum of the
+            // wanted left Ritz vectors. Exact shifts, if they worked, would also give a
+            // combination of these vectors (Morgan 1996).
+            if ((which == 0) && sis_split(dim, &work[ialpha], &work[ibeta], eps * anorm))
+            {
+                BLAS_FUNC(scopy)(&dim, &work[ialpha], &int1, &work[ialpha1], &int1);
+                BLAS_FUNC(scopy)(&dim, &work[ibeta], &int1, &work[ibeta1], &int1);
+                ssum_smallest((dim == m), dim, *neig, &work[ialpha1], &work[ibeta1], &work[ip], &work[iq],
+                              &work[iwrk], &work[ibnd]);
+                sgemm_ovwr_left(0, m, 1, dim + 1, 1.0f, U, ldu, &work[ibnd], dim + 1, &work[iwrk], lwrk);
+                rnorm = BLAS_FUNC(snrm2)(&m, U, &int1);
+                kold = 0;  // Keep no columns
+                iter++;
+                continue;
+            }
+
+            if (p < 0)
+            {
+                k = snum_keep(dim, *neig, nconv, &work[ialpha1]);
+                kold = k;
+            }
+
             // Implicit restart:
             // Apply shifts mu_1, mu_2,...,mu_p to "back up" the
             // bidiagonalization (dim-k) steps to
@@ -175,7 +443,7 @@ void slansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             nshft = 0;
             if (which == 0)  // smallest
             {
-                for (i = 0; i < k; i++)
+                for (i = 0; i < dim - k; i++)
                 {
                     relgap = (work[ialpha1 + i] - work[ibnd + i] - work[ialpha1 + dim - *neig - 1]);
                     if (relgap > doption[3] * work[ialpha1 + dim - *neig - 1])
@@ -233,9 +501,18 @@ void slansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             sgemm_ovwr_left(0, n, k, dim, 1.0f, V, ldv, &work[iq], dim, &work[iwrk], lwrk / k);
 
             rnorm = work[ibeta + k - 1];
+
+            // Use full reorthogonalization from now on. After a restart, A * V = U * B is not
+            // true to working precision, so the mu and nu recurrences in lanbpro estimate too
+            // small a loss of orthogonality. Hernandez, Roman and Tomas (2008, section 3) also
+            // found this necessary.
+            doption[0] = 0.0f;
         }
         iter++;
     }
+
+    // Not enough triplets converged within the allowed restarts
+    if ((*info == 0) && (nconv < *neig)) { *info = -1; }
 
     // Calculate singular vectors if requested
     if ((nconv >= *neig || *info > 0) && (jobu || jobv))
@@ -274,7 +551,8 @@ void dlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
 
     // Guard against absurd arguments
     dim = int_min(int_min(dim, n + 1), m + 1);
-    k = dim - p;
+    // A restart keeps k columns. If p is negative, num_keep chooses k at each restart.
+    k = (p < 0) ? *neig : dim - p;
     tol = fmin(1.0, fmax(16.0 * eps, tolin));
     anorm = 0.0;
 
@@ -319,8 +597,9 @@ void dlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
         // Zero out bounds array
         for (i = 0; i < dim + 1; i++) { work[ibnd + i] = 0.0; }
 
-        // QR factorization of bidiagonal matrix
-        dbdqr((dim == int_min(m, n)), 0, dim, &work[ialpha1], &work[ibeta1], &work[ibnd + dim - 1], &work[ibnd + dim], &work[ip], dim + 1);
+        // QR factorization of bidiagonal matrix. If U has m columns, its span is complete,
+        // and the last row of B is zero.
+        dbdqr((dim == m), 0, dim, &work[ialpha1], &work[ibeta1], &work[ibnd + dim - 1], &work[ibnd + dim], &work[ip], dim + 1);
 
         // SVD of bidiagonal matrix
         BLAS_FUNC(dbdsqr)("U", &dim, &int0, &int1, &int0, &work[ialpha1], &work[ibeta1], work, &int1, &work[ibnd], &int1, work, &int1, &work[iwrk], &lapinfo);
@@ -333,17 +612,20 @@ void dlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             anorm = fmax(anorm, work[ialpha1]);
         }
 
-        // Scale error bounds by rnorm
+        // Scale error bounds by rnorm. If V has n columns, its span is complete, and the
+        // singular values of B are exact.
         for (i = 0; i < dim; i++)
         {
-            work[ibnd + i] = fabs(rnorm * work[ibnd + i]);
+            work[ibnd + i] = (dim == n) ? 0.0 : fabs(rnorm * work[ibnd + i]);
         }
 
-        // Refine error bounds using the "Gap theorem"
-        if (which == 0)  // which == 'S' (smallest)
+        // Refine error bounds using the "Gap theorem", but not for the smallest singular values.
+        // The theorem needs the gap to every other singular value of A. A value that B does not
+        // contain yet, such as the second copy of a repeated value, can make that gap much
+        // smaller than it seems. The bounds without refinement are the residual norms; Baglama
+        // and Reichel (2005, eq. 2.13) also test these.
+        if (which != 0)
         {
-            drefinebounds(int_min(m, n), dim, &work[ialpha1], &work[ibnd], epsn * anorm, eps34);
-        } else {  // which == 'L' (largest)
             drefinebounds(int_min(m, n), int_min(dim, *neig), &work[ialpha1], &work[ibnd], epsn * anorm, eps34);
         }
 
@@ -392,6 +674,30 @@ void dlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
 
         if (nconv < *neig)
         {
+            // If a negligible element splits B, the shifts below act only on the first block
+            // (Sorensen 1992, Remark 3; Lehoucq and Sorensen 1996, section 4.3), so restarts can
+            // keep the wrong vectors forever. Start again from one vector, the sum of the
+            // wanted left Ritz vectors. Exact shifts, if they worked, would also give a
+            // combination of these vectors (Morgan 1996).
+            if ((which == 0) && dis_split(dim, &work[ialpha], &work[ibeta], eps * anorm))
+            {
+                BLAS_FUNC(dcopy)(&dim, &work[ialpha], &int1, &work[ialpha1], &int1);
+                BLAS_FUNC(dcopy)(&dim, &work[ibeta], &int1, &work[ibeta1], &int1);
+                dsum_smallest((dim == m), dim, *neig, &work[ialpha1], &work[ibeta1], &work[ip], &work[iq],
+                              &work[iwrk], &work[ibnd]);
+                dgemm_ovwr_left(0, m, 1, dim + 1, 1.0, U, ldu, &work[ibnd], dim + 1, &work[iwrk], lwrk);
+                rnorm = BLAS_FUNC(dnrm2)(&m, U, &int1);
+                kold = 0;  // Keep no columns
+                iter++;
+                continue;
+            }
+
+            if (p < 0)
+            {
+                k = dnum_keep(dim, *neig, nconv, &work[ialpha1]);
+                kold = k;
+            }
+
             // Implicit restart:
             // Apply shifts mu_1, mu_2,...,mu_p to "back up" the
             // bidiagonalization (dim-k) steps to
@@ -409,7 +715,7 @@ void dlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             nshft = 0;
             if (which == 0)  // smallest
             {
-                for (i = 0; i < k; i++)
+                for (i = 0; i < dim - k; i++)
                 {
                     relgap = (work[ialpha1 + i] - work[ibnd + i] - work[ialpha1 + dim - *neig - 1]);
                     if (relgap > doption[3] * work[ialpha1 + dim - *neig - 1])
@@ -467,9 +773,18 @@ void dlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             dgemm_ovwr_left(0, n, k, dim, 1.0, V, ldv, &work[iq], dim, &work[iwrk], lwrk / k);
 
             rnorm = work[ibeta + k - 1];
+
+            // Use full reorthogonalization from now on. After a restart, A * V = U * B is not
+            // true to working precision, so the mu and nu recurrences in lanbpro estimate too
+            // small a loss of orthogonality. Hernandez, Roman and Tomas (2008, section 3) also
+            // found this necessary.
+            doption[0] = 0.0;
         }
         iter++;
     }
+
+    // Not enough triplets converged within the allowed restarts
+    if ((*info == 0) && (nconv < *neig)) { *info = -1; }
 
     // Calculate singular vectors if requested
     if ((nconv >= *neig || *info > 0) && (jobu || jobv))
@@ -509,7 +824,8 @@ void clansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
 
     // Guard against absurd arguments
     dim = int_min(int_min(dim, n + 1), m + 1);
-    k = dim - p;
+    // A restart keeps k columns. If p is negative, num_keep chooses k at each restart.
+    k = (p < 0) ? *neig : dim - p;
     tol = fminf(1.0f, fmaxf(16.0f * eps, tolin));
     anorm = 0.0f;
 
@@ -554,8 +870,9 @@ void clansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
         // Zero out bounds array
         for (i = 0; i < dim + 1; i++) { work[ibnd + i] = 0.0f; }
 
-        // QR factorization of bidiagonal matrix
-        sbdqr((dim == int_min(m, n)), 0, dim, &work[ialpha1], &work[ibeta1], &work[ibnd + dim - 1], &work[ibnd + dim], &work[ip], dim + 1);
+        // QR factorization of bidiagonal matrix. If U has m columns, its span is complete,
+        // and the last row of B is zero.
+        sbdqr((dim == m), 0, dim, &work[ialpha1], &work[ibeta1], &work[ibnd + dim - 1], &work[ibnd + dim], &work[ip], dim + 1);
 
         // SVD of bidiagonal matrix
         BLAS_FUNC(sbdsqr)("U", &dim, &int0, &int1, &int0, &work[ialpha1], &work[ibeta1], work, &int1, &work[ibnd], &int1, work, &int1, &work[iwrk], &lapinfo);
@@ -568,14 +885,17 @@ void clansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             anorm = fmaxf(anorm, work[ialpha1]);
         }
 
-        // Scale error bounds by rnorm
-        for (i = 0; i < dim; i++) { work[ibnd + i] = fabsf(rnorm * work[ibnd + i]); }
+        // Scale error bounds by rnorm. If V has n columns, its span is complete, and the
+        // singular values of B are exact.
+        for (i = 0; i < dim; i++) { work[ibnd + i] = (dim == n) ? 0.0f : fabsf(rnorm * work[ibnd + i]); }
 
-        // Refine error bounds using the "Gap theorem"
-        if (which == 0)  // which == 'S' (smallest)
+        // Refine error bounds using the "Gap theorem", but not for the smallest singular values.
+        // The theorem needs the gap to every other singular value of A. A value that B does not
+        // contain yet, such as the second copy of a repeated value, can make that gap much
+        // smaller than it seems. The bounds without refinement are the residual norms; Baglama
+        // and Reichel (2005, eq. 2.13) also test these.
+        if (which != 0)
         {
-            srefinebounds(int_min(m, n), dim, &work[ialpha1], &work[ibnd], epsn * anorm, eps34);
-        } else {  // which == 'L' (largest)
             srefinebounds(int_min(m, n), int_min(dim, *neig), &work[ialpha1], &work[ibnd], epsn * anorm, eps34);
         }
 
@@ -624,6 +944,30 @@ void clansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
 
         if (nconv < *neig)
         {
+            // If a negligible element splits B, the shifts below act only on the first block
+            // (Sorensen 1992, Remark 3; Lehoucq and Sorensen 1996, section 4.3), so restarts can
+            // keep the wrong vectors forever. Start again from one vector, the sum of the
+            // wanted left Ritz vectors. Exact shifts, if they worked, would also give a
+            // combination of these vectors (Morgan 1996).
+            if ((which == 0) && sis_split(dim, &work[ialpha], &work[ibeta], eps * anorm))
+            {
+                BLAS_FUNC(scopy)(&dim, &work[ialpha], &int1, &work[ialpha1], &int1);
+                BLAS_FUNC(scopy)(&dim, &work[ibeta], &int1, &work[ibeta1], &int1);
+                ssum_smallest((dim == m), dim, *neig, &work[ialpha1], &work[ibeta1], &work[ip], &work[iq],
+                              &work[iwrk], &work[ibnd]);
+                csgemm_ovwr_left(0, m, 1, dim + 1, U, ldu, &work[ibnd], dim + 1, cwork, lcwork);
+                rnorm = BLAS_FUNC(scnrm2)(&m, U, &int1);
+                kold = 0;  // Keep no columns
+                iter++;
+                continue;
+            }
+
+            if (p < 0)
+            {
+                k = snum_keep(dim, *neig, nconv, &work[ialpha1]);
+                kold = k;
+            }
+
             // Implicit restart:
             // Apply shifts mu_1, mu_2,...,mu_p to "back up" the
             // bidiagonalization (dim-k) steps to
@@ -641,7 +985,7 @@ void clansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             nshft = 0;
             if (which == 0)  // smallest
             {
-                for (i = 0; i < k; i++)
+                for (i = 0; i < dim - k; i++)
                 {
                     relgap = (work[ialpha1 + i] - work[ibnd + i] - work[ialpha1 + dim - *neig - 1]);
                     if (relgap > soption[3] * work[ialpha1 + dim - *neig - 1])
@@ -699,9 +1043,18 @@ void clansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             csgemm_ovwr_left(0, n, k, dim, V, ldv, &work[iq], dim, cwork, lcwork / k);
 
             rnorm = work[ibeta + k - 1];
+
+            // Use full reorthogonalization from now on. After a restart, A * V = U * B is not
+            // true to working precision, so the mu and nu recurrences in lanbpro estimate too
+            // small a loss of orthogonality. Hernandez, Roman and Tomas (2008, section 3) also
+            // found this necessary.
+            soption[0] = 0.0f;
         }
         iter++;
     }
+
+    // Not enough triplets converged within the allowed restarts
+    if ((*info == 0) && (nconv < *neig)) { *info = -1; }
 
     // Calculate singular vectors if requested
     if ((nconv >= *neig || *info > 0) && (jobu || jobv))
@@ -741,7 +1094,8 @@ void zlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
 
     // Guard against absurd arguments
     dim = int_min(int_min(dim, n + 1), m + 1);
-    k = dim - p;
+    // A restart keeps k columns. If p is negative, num_keep chooses k at each restart.
+    k = (p < 0) ? *neig : dim - p;
     tol = fmin(1.0, fmax(16.0 * eps, tolin));
     anorm = 0.0;
 
@@ -786,8 +1140,9 @@ void zlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
         // Zero out bounds array
         for (i = 0; i < dim + 1; i++) { work[ibnd + i] = 0.0; }
 
-        // QR factorization of bidiagonal matrix
-        dbdqr((dim == int_min(m, n)), 0, dim, &work[ialpha1], &work[ibeta1], &work[ibnd + dim - 1], &work[ibnd + dim], &work[ip], dim + 1);
+        // QR factorization of bidiagonal matrix. If U has m columns, its span is complete,
+        // and the last row of B is zero.
+        dbdqr((dim == m), 0, dim, &work[ialpha1], &work[ibeta1], &work[ibnd + dim - 1], &work[ibnd + dim], &work[ip], dim + 1);
 
         // SVD of bidiagonal matrix
         BLAS_FUNC(dbdsqr)("U", &dim, &int0, &int1, &int0, &work[ialpha1], &work[ibeta1], work, &int1, &work[ibnd], &int1, work, &int1, &work[iwrk], &lapinfo);
@@ -800,17 +1155,20 @@ void zlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             anorm = fmax(anorm, work[ialpha1]);
         }
 
-        // Scale error bounds by rnorm
+        // Scale error bounds by rnorm. If V has n columns, its span is complete, and the
+        // singular values of B are exact.
         for (i = 0; i < dim; i++)
         {
-            work[ibnd + i] = fabs(rnorm * work[ibnd + i]);
+            work[ibnd + i] = (dim == n) ? 0.0 : fabs(rnorm * work[ibnd + i]);
         }
 
-        // Refine error bounds using the "Gap theorem"
-        if (which == 0)  // which == 'S' (smallest)
+        // Refine error bounds using the "Gap theorem", but not for the smallest singular values.
+        // The theorem needs the gap to every other singular value of A. A value that B does not
+        // contain yet, such as the second copy of a repeated value, can make that gap much
+        // smaller than it seems. The bounds without refinement are the residual norms; Baglama
+        // and Reichel (2005, eq. 2.13) also test these.
+        if (which != 0)
         {
-            drefinebounds(int_min(m, n), dim, &work[ialpha1], &work[ibnd], epsn * anorm, eps34);
-        } else {  // which == 'L' (largest)
             drefinebounds(int_min(m, n), int_min(dim, *neig), &work[ialpha1], &work[ibnd], epsn * anorm, eps34);
         }
 
@@ -859,6 +1217,30 @@ void zlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
 
         if (nconv < *neig)
         {
+            // If a negligible element splits B, the shifts below act only on the first block
+            // (Sorensen 1992, Remark 3; Lehoucq and Sorensen 1996, section 4.3), so restarts can
+            // keep the wrong vectors forever. Start again from one vector, the sum of the
+            // wanted left Ritz vectors. Exact shifts, if they worked, would also give a
+            // combination of these vectors (Morgan 1996).
+            if ((which == 0) && dis_split(dim, &work[ialpha], &work[ibeta], eps * anorm))
+            {
+                BLAS_FUNC(dcopy)(&dim, &work[ialpha], &int1, &work[ialpha1], &int1);
+                BLAS_FUNC(dcopy)(&dim, &work[ibeta], &int1, &work[ibeta1], &int1);
+                dsum_smallest((dim == m), dim, *neig, &work[ialpha1], &work[ibeta1], &work[ip], &work[iq],
+                              &work[iwrk], &work[ibnd]);
+                zdgemm_ovwr_left(0, m, 1, dim + 1, U, ldu, &work[ibnd], dim + 1, zwork, lzwork);
+                rnorm = BLAS_FUNC(dznrm2)(&m, U, &int1);
+                kold = 0;  // Keep no columns
+                iter++;
+                continue;
+            }
+
+            if (p < 0)
+            {
+                k = dnum_keep(dim, *neig, nconv, &work[ialpha1]);
+                kold = k;
+            }
+
             // Implicit restart:
             // Apply shifts mu_1, mu_2,...,mu_p to "back up" the
             // bidiagonalization (dim-k) steps to
@@ -876,7 +1258,7 @@ void zlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             nshft = 0;
             if (which == 0)  // smallest
             {
-                for (i = 0; i < k; i++)
+                for (i = 0; i < dim - k; i++)
                 {
                     relgap = (work[ialpha1 + i] - work[ibnd + i] - work[ialpha1 + dim - *neig - 1]);
                     if (relgap > doption[3] * work[ialpha1 + dim - *neig - 1])
@@ -934,9 +1316,18 @@ void zlansvd_irl(int which, int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_
             zdgemm_ovwr_left(0, n, k, dim, V, ldv, &work[iq], dim, zwork, lzwork / k);
 
             rnorm = work[ibeta + k - 1];
+
+            // Use full reorthogonalization from now on. After a restart, A * V = U * B is not
+            // true to working precision, so the mu and nu recurrences in lanbpro estimate too
+            // small a loss of orthogonality. Hernandez, Roman and Tomas (2008, section 3) also
+            // found this necessary.
+            doption[0] = 0.0;
         }
         iter++;
     }
+
+    // Not enough triplets converged within the allowed restarts
+    if ((*info == 0) && (nconv < *neig)) { *info = -1; }
 
     // Calculate singular vectors if requested
     if ((nconv >= *neig || *info > 0) && (jobu || jobv))

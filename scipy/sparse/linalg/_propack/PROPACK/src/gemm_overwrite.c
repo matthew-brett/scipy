@@ -265,7 +265,7 @@ void dgemm_ovwr_left(const CBLAS_INT transb, CBLAS_INT m, CBLAS_INT n, CBLAS_INT
 /**
  * @brief Naive (complex float) x (float) GEMM kernel.
  *
- * @param transb Whether to transpose B (ignored, always A * B^T)
+ * @param transb Whether to transpose B
  * @param m Number of rows of A and C
  * @param n Number of columns of B and C
  * @param k Number of columns of A and rows of B
@@ -284,7 +284,6 @@ static void csgemm_kernel(
     const CBLAS_INT transb, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, const PROPACK_CPLXF_TYPE* restrict A, CBLAS_INT lda,
     const float* restrict B, CBLAS_INT ldb, PROPACK_CPLXF_TYPE* restrict C, CBLAS_INT ldc)
 {
-    (void)transb;  // Unused parameter
     // Initialize C to zero
     for (CBLAS_INT j = 0; j < n; j++)
     {
@@ -293,12 +292,12 @@ static void csgemm_kernel(
             C[i + j * ldc] = PROPACK_cplxf(0.0f, 0.0f );
         }
     }
-    // Always compute C = A * B^T
+    // Compute C = A * op(B)
     for (CBLAS_INT l = 0; l < k; l++)
     {
         for (CBLAS_INT j = 0; j < n; j++)
         {
-            float b_val = B[j + l * ldb];
+            float b_val = transb ? B[j + l * ldb] : B[l + j * ldb];
             for (CBLAS_INT i = 0; i < m; i++)
             {
 #ifdef _MSC_VER
@@ -360,7 +359,7 @@ void csgemm_ovwr_left(
 /**
  * @brief Naive (complex double) x (double) GEMM kernel.
  *
- * @param transb Whether to transpose B (ignored, always A * B^T)
+ * @param transb Whether to transpose B
  * @param m Number of rows of A and C
  * @param n Number of columns of B and C
  * @param k Number of columns of A and rows of B
@@ -379,7 +378,6 @@ static void zdgemm_kernel(
     const CBLAS_INT transb, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, const PROPACK_CPLX_TYPE* restrict A, CBLAS_INT lda,
     const double* restrict B, CBLAS_INT ldb, PROPACK_CPLX_TYPE* restrict C, CBLAS_INT ldc)
 {
-    (void)transb;  // Unused parameter
     // Initialize C to zero
     for (CBLAS_INT j = 0; j < n; j++)
     {
@@ -388,12 +386,12 @@ static void zdgemm_kernel(
             C[i + j * ldc] = PROPACK_cplx(0.0, 0.0);
         }
     }
-    // Always compute C = A * B^T
+    // Compute C = A * op(B)
     for (CBLAS_INT l = 0; l < k; l++)
     {
         for (CBLAS_INT j = 0; j < n; j++)
         {
-            double b_val = B[j + l * ldb];
+            double b_val = transb ? B[j + l * ldb] : B[l + j * ldb];
             for (CBLAS_INT i = 0; i < m; i++)
             {
 #ifdef _MSC_VER

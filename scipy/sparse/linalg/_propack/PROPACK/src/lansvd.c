@@ -77,8 +77,9 @@ void slansvd(int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, CBLAS_IN
         // Zero out bounds array
         for (i = 0; i < j + 1; i++) { work[ibnd + i] = 0.0f; }
 
-        // QR factorization of bidiagonal matrix
-        sbdqr((j == int_min(m, n)), 0, j, &work[ib1], &work[ib1 + lanmax], &work[ibnd + j - 1], &work[ibnd + j], &work[ip], lanmax + 1);
+        // QR factorization of bidiagonal matrix. If U has m columns, its span is complete,
+        // and the last row of B is zero.
+        sbdqr((j == m), 0, j, &work[ib1], &work[ib1 + lanmax], &work[ibnd + j - 1], &work[ibnd + j], &work[ip], lanmax + 1);
 
         // SVD of bidiagonal matrix
         BLAS_FUNC(sbdsqr)("U", &j, &int0, &int1, &int0, &work[ib1], &work[ib1 + lanmax], work, &int1, &work[ibnd], &int1, work, &int1, &work[iwrk], &lapinfo);
@@ -91,8 +92,9 @@ void slansvd(int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, CBLAS_IN
             anorm = fmaxf(anorm, work[ib1]);
         }
 
-        // Scale error bounds by rnorm
-        for (i = 0; i < j+1; i++) { work[ibnd + i] = fabsf(rnorm * work[ibnd + i]); }
+        // Scale error bounds by rnorm. If V has n columns, its span is complete, and the
+        // singular values of B are exact.
+        for (i = 0; i < j+1; i++) { work[ibnd + i] = (j == n) ? 0.0f : fabsf(rnorm * work[ibnd + i]); }
 
         // Refine error bounds using the "Gap theorem"
         srefinebounds(int_min(m, n), j, &work[ib1], &work[ibnd], epsn * anorm, eps34);
@@ -220,8 +222,9 @@ void dlansvd(int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, CBLAS_IN
         // Zero out bounds array
         for (i = 0; i < j + 1; i++) { work[ibnd + i] = 0.0; }
 
-        // QR factorization of bidiagonal matrix
-        dbdqr((j == int_min(m, n)), 0, j, &work[ib1], &work[ib1 + lanmax], &work[ibnd + j - 1], &work[ibnd + j], &work[ip], lanmax + 1);
+        // QR factorization of bidiagonal matrix. If U has m columns, its span is complete,
+        // and the last row of B is zero.
+        dbdqr((j == m), 0, j, &work[ib1], &work[ib1 + lanmax], &work[ibnd + j - 1], &work[ibnd + j], &work[ip], lanmax + 1);
 
         // SVD of bidiagonal matrix
         BLAS_FUNC(dbdsqr)("U", &j, &int0, &int1, &int0, &work[ib1], &work[ib1 + lanmax], work, &int1, &work[ibnd], &int1, work, &int1, &work[iwrk], &lapinfo);
@@ -234,8 +237,9 @@ void dlansvd(int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, CBLAS_IN
             anorm = fmax(anorm, work[ib1]);
         }
 
-        // Scale error bounds by rnorm
-        for (i = 0; i < j+1; i++) { work[ibnd + i] = fabs(rnorm * work[ibnd + i]); }
+        // Scale error bounds by rnorm. If V has n columns, its span is complete, and the
+        // singular values of B are exact.
+        for (i = 0; i < j+1; i++) { work[ibnd + i] = (j == n) ? 0.0 : fabs(rnorm * work[ibnd + i]); }
 
         // Refine error bounds using the "Gap theorem"
         drefinebounds(int_min(m, n), j, &work[ib1], &work[ibnd], epsn * anorm, eps34);
@@ -366,8 +370,9 @@ void clansvd(int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, CBLAS_IN
         // Zero out bounds array
         for (i = 0; i < j + 1; i++) { work[ibnd + i] = 0.0f; }
 
-        // QR factorization of bidiagonal matrix
-        sbdqr((j == int_min(m, n)), 0, j, &work[ib1], &work[ib1 + lanmax], &work[ibnd + j - 1], &work[ibnd + j], &work[ip], lanmax + 1);
+        // QR factorization of bidiagonal matrix. If U has m columns, its span is complete,
+        // and the last row of B is zero.
+        sbdqr((j == m), 0, j, &work[ib1], &work[ib1 + lanmax], &work[ibnd + j - 1], &work[ibnd + j], &work[ip], lanmax + 1);
 
         // SVD of bidiagonal matrix
         BLAS_FUNC(sbdsqr)("U", &j, &int0, &int1, &int0, &work[ib1], &work[ib1 + lanmax], work, &int1, &work[ibnd], &int1, work, &int1, &work[iwrk], &lapinfo);
@@ -380,8 +385,9 @@ void clansvd(int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, CBLAS_IN
             anorm = fmaxf(anorm, work[ib1]);
         }
 
-        // Scale error bounds by rnorm
-        for (i = 0; i < j+1; i++) { work[ibnd + i] = fabsf(rnorm * work[ibnd + i]); }
+        // Scale error bounds by rnorm. If V has n columns, its span is complete, and the
+        // singular values of B are exact.
+        for (i = 0; i < j+1; i++) { work[ibnd + i] = (j == n) ? 0.0f : fabsf(rnorm * work[ibnd + i]); }
 
         // Refine error bounds using the "Gap theorem"
         srefinebounds(int_min(m, n), j, &work[ib1], &work[ibnd], epsn * anorm, eps34);
@@ -512,8 +518,9 @@ void zlansvd(int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, CBLAS_IN
         // Zero out bounds array
         for (i = 0; i < j + 1; i++) { work[ibnd + i] = 0.0; }
 
-        // QR factorization of bidiagonal matrix
-        dbdqr((j == int_min(m, n)), 0, j, &work[ib1], &work[ib1 + lanmax], &work[ibnd + j - 1], &work[ibnd + j], &work[ip], lanmax + 1);
+        // QR factorization of bidiagonal matrix. If U has m columns, its span is complete,
+        // and the last row of B is zero.
+        dbdqr((j == m), 0, j, &work[ib1], &work[ib1 + lanmax], &work[ibnd + j - 1], &work[ibnd + j], &work[ip], lanmax + 1);
 
         // SVD of bidiagonal matrix
         BLAS_FUNC(dbdsqr)("U", &j, &int0, &int1, &int0, &work[ib1], &work[ib1 + lanmax], work, &int1, &work[ibnd], &int1, work, &int1, &work[iwrk], &lapinfo);
@@ -526,8 +533,9 @@ void zlansvd(int jobu, int jobv, CBLAS_INT m, CBLAS_INT n, CBLAS_INT k, CBLAS_IN
             anorm = fmax(anorm, work[ib1]);
         }
 
-        // Scale error bounds by rnorm
-        for (i = 0; i < j+1; i++) { work[ibnd + i] = fabs(rnorm * work[ibnd + i]); }
+        // Scale error bounds by rnorm. If V has n columns, its span is complete, and the
+        // singular values of B are exact.
+        for (i = 0; i < j+1; i++) { work[ibnd + i] = (j == n) ? 0.0 : fabs(rnorm * work[ibnd + i]); }
 
         // Refine error bounds using the "Gap theorem"
         drefinebounds(int_min(m, n), j, &work[ib1], &work[ibnd], epsn * anorm, eps34);

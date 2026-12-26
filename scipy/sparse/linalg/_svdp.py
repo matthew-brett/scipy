@@ -121,9 +121,13 @@ def _svdp(A, k, which='LM', irl_mode=True, kmax=None,
         The smallest relative gap allowed between any shift in IRL mode.
         Default is ``0.001``.  Accessed only if ``irl_mode=True``.
     shifts : int, optional
-        Number of shifts per restart in IRL mode.  Default is determined
-        to satisfy ``k <= min(kmax-shifts, m, n)``.  Must be
-        >= 0, but choosing 0 might lead to performance degradation.
+        Number of shifts per restart in IRL mode.  A restart keeps
+        ``kmax - shifts`` vectors, and replaces the others.  Must be >= 0, and
+        satisfy ``k <= min(kmax-shifts, m, n)``.  With 0 shifts, a restart
+        cannot improve the result.
+        The default for ``which='LM'`` is ``kmax - k``, to keep ``k`` vectors.
+        The default for ``which='SM'`` is to choose the number at each restart,
+        from the current estimates of the singular values [1]_.
         Accessed only if ``irl_mode=True``.
     maxiter : int, optional
         Maximum number of restarts in IRL mode.  Default is ``1000``.
@@ -149,6 +153,11 @@ def _svdp(A, k, which='LM', irl_mode=True, kmax=None,
     sigma_bound : ndarray
         the error bounds on the singular values sigma, returned only if
         ``full_output=True``.
+
+    References
+    ----------
+    .. [1] K. Wu and H. Simon, "Thick-restart Lanczos method for large symmetric
+           eigenvalue problems", SIAM J. Matrix Anal. Appl. 22(2), pp. 602-616, 2000.
 
     """
     if rng is None:
@@ -184,8 +193,9 @@ def _svdp(A, k, which='LM', irl_mode=True, kmax=None,
     if maxiter is None:
         maxiter = 1000
 
-    # guard against unnecessarily large kmax
-    kmax = min(m + 1, n + 1, kmax)
+    # guard against too large kmax: there are at most min(m, n) orthogonal
+    # singular vectors on each side
+    kmax = min(m, n, kmax)
     if kmax < k:
         raise ValueError(
             "kmax must be greater than or equal to k, "
@@ -225,8 +235,9 @@ def _svdp(A, k, which='LM', irl_mode=True, kmax=None,
 
         # validate or find default shifts
         if shifts is None:
-            shifts = kmax - k
-        if k > min(kmax - shifts, m, n):
+            # -1 tells PROPACK to choose the number of shifts at each restart
+            shifts = -1 if which == 'SM' else kmax - k
+        elif k > min(kmax - shifts, m, n):
             raise ValueError('shifts must satisfy '
                              'k <= min(kmax-shifts, m, n)!')
         elif shifts < 0:
@@ -294,9 +305,13 @@ def _svdp(A, k, which='LM', irl_mode=True, kmax=None,
         raise LinAlgError(
             f"An invariant subspace of dimension {info} was found.")
     elif info < 0:
+        limit = f"kmax={kmax} iterations"
+        if irl_mode:
+            limit += f" and {maxiter} restarts"
+        # `kmax` is `maxiter` in the public function, `svds`
         raise LinAlgError(
-            f"k={k} singular triplets did not converge within "
-            f"kmax={kmax} iterations")
+            f"k={k} singular triplets did not converge within {limit}. "
+            "In `svds`, try a larger `maxiter`, or `solver='arpack'`.")
 
     # info == 0: The K largest (or smallest) singular triplets were computed
     # successfully!
